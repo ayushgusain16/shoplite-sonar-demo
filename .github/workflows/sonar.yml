@@ -1,6 +1,6 @@
 name: SonarCloud analysis
 
-# Runs on every pull request, and on every push to main
+# Runs on every pull request, and on every push to main.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -14,8 +14,6 @@ jobs:
   sonar:
     name: Test and scan
     runs-on: ubuntu-latest
-    # The SONAR_TOKEN secret lives in the "SONARQUBE" GitHub environment.
-    environment: SONARQUBE
 
     steps:
       - name: Check out the code
