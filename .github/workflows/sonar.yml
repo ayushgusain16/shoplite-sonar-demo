@@ -1,0 +1,47 @@
+name: SonarCloud analysis
+
+# Runs on every pull request, and on every push to main.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  sonar:
+    name: Test and scan
+    runs-on: ubuntu-latest
+    # The SONAR_TOKEN secret lives in the "SONARQUBE" GitHub environment.
+    environment: SONARQUBE
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+        with:
+          # SonarCloud needs the full git history to blame and track new code.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests with coverage
+        # Creates coverage.xml and test-results.xml, which the scanner reads
+        # (see sonar-project.properties).
+        run: pytest --cov=app --cov-report=xml --junitxml=test-results.xml
+
+      - name: SonarCloud scan
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          # Make this job fail when the Quality Gate fails.
+          args: -Dsonar.qualitygate.wait=true
