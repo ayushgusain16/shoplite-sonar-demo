@@ -1,6 +1,6 @@
 name: SonarCloud analysis
 
-# Runs on every pull request, and on every push to main.
+# Runs on every pull request, and on every push to main
 on:
   pull_request:
     types: [opened, synchronize, reopened]
