@@ -1,0 +1,37 @@
+# SonarQube server + the scanner, for local practice.
+#
+#   Start the server:     docker compose up -d sonarqube
+#   Run an analysis:      docker compose run --rm scanner
+#   Stop everything:      docker compose down
+#
+# The token for the scanner is read from the .env file (see .env.example).
+
+services:
+  sonarqube:
+    image: sonarqube:community
+    container_name: sonarqube
+    ports:
+      - "9000:9000"
+    environment:
+      # Skips a Linux memory check so it starts on any laptop (fine for practice only).
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+      - sonarqube_extensions:/opt/sonarqube/extensions
+      - sonarqube_logs:/opt/sonarqube/logs
+
+  scanner:
+    image: sonarsource/sonar-scanner-cli:latest
+    profiles: ["scan"]          # not started by "docker compose up", only by "run"
+    depends_on:
+      - sonarqube
+    environment:
+      SONAR_HOST_URL: http://host.docker.internal:9000
+      SONAR_TOKEN: ${SONAR_TOKEN}
+    volumes:
+      - .:/usr/src
+
+volumes:
+  sonarqube_data:
+  sonarqube_extensions:
+  sonarqube_logs:
