@@ -157,26 +157,57 @@ jobs:
                   )
               return {"type": "doc", "version": 1, "content": paragraphs}
 
+          auth = base64.b64encode(
+              f'{os.environ["JIRA_EMAIL"]}:{os.environ["JIRA_API_TOKEN"]}'.encode()
+          ).decode()
+          headers = {
+              "Authorization": f"Basic {auth}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+          }
+
+          # Resolve a valid issue type for this project (names differ by template).
+          meta_req = urllib.request.Request(
+              f"{base}/rest/api/3/issue/createmeta/{urllib.parse.quote(project)}/issuetypes",
+              headers=headers,
+          )
+          with urllib.request.urlopen(meta_req, timeout=60) as resp:
+              meta = json.load(resp)
+
+          issue_types = meta.get("issueTypes") or meta.get("values") or []
+          if not issue_types:
+              print(f"No creatable issue types found for project {project}: {meta}")
+              raise SystemExit(1)
+
+          preferred = ("Bug", "Task", "Story", "Incident")
+          by_name = {t.get("name", ""): t for t in issue_types if not t.get("subtask")}
+          chosen = None
+          for name in preferred:
+              if name in by_name:
+                  chosen = by_name[name]
+                  break
+          if chosen is None:
+              chosen = next((t for t in issue_types if not t.get("subtask")), issue_types[0])
+
+          print(
+              "Using Jira issue type "
+              f"{chosen.get('name')} (id={chosen.get('id')}); "
+              f"available={[t.get('name') for t in issue_types]}"
+          )
+
           payload = {
               "fields": {
                   "project": {"key": project},
                   "summary": summary[:255],
-                  "issuetype": {"name": "Bug"},
+                  "issuetype": {"id": chosen["id"]},
                   "description": text_to_adf(body_text),
               }
           }
 
-          auth = base64.b64encode(
-              f'{os.environ["JIRA_EMAIL"]}:{os.environ["JIRA_API_TOKEN"]}'.encode()
-          ).decode()
           req = urllib.request.Request(
               f"{base}/rest/api/3/issue",
               data=json.dumps(payload).encode(),
-              headers={
-                  "Authorization": f"Basic {auth}",
-                  "Content-Type": "application/json",
-                  "Accept": "application/json",
-              },
+              headers=headers,
               method="POST",
           )
 
