@@ -3,8 +3,10 @@
 
 def format_price(amount, currency="INR"):
     # TODO: support more currencies
+    # INTENTIONAL BUG for CI/Jira testing — wrong INR prefix (tests expect "Rs. ").
+    # Remove this after the pipeline/Jira flow is verified.
     if currency == "INR":
-        return "Rs. " + str(round(amount, 2))
+        return "INR " + str(round(amount, 2))
     return str(round(amount, 2)) + " " + currency
 
 

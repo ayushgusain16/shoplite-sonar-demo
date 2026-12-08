@@ -45,6 +45,158 @@ jobs:
           # Make this job fail when the Quality Gate fails.
           args: -Dsonar.qualitygate.wait=true
 
+      - name: Create Jira ticket
+        # Only when a previous step failed (usually Quality Gate / tests).
+        id: jira
+        if: failure()
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ayushgusain16_shoplite-sonar-demo
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 <<'PY'
+          import json, os, urllib.error, urllib.parse, urllib.request, base64
+
+          required = [
+              "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_PROJECT_KEY",
+          ]
+          missing = [k for k in required if not os.environ.get(k)]
+          if missing:
+              print(f"Missing secrets: {', '.join(missing)}; skipping Jira ticket.")
+              raise SystemExit(0)
+
+          base = os.environ["JIRA_BASE_URL"].rstrip("/")
+          project = os.environ["JIRA_PROJECT_KEY"]
+          sonar_key = os.environ["SONAR_PROJECT_KEY"]
+          sonar_token = os.environ.get("SONAR_TOKEN", "")
+          pr_number = os.environ.get("PR_NUMBER", "")
+          event_name = os.environ.get("EVENT_NAME", "")
+          pr_url = os.environ.get("PR_URL", "")
+          run_url = os.environ["RUN_URL"]
+          repo = os.environ["REPO"]
+          ref = os.environ.get("REF", "")
+          sha = os.environ.get("SHA", "")[:7]
+
+          # ---- Fetch a short Sonar issue summary (best-effort) ----
+          issue_lines = []
+          if sonar_token:
+              params = {
+                  "componentKeys": sonar_key,
+                  "resolved": "false",
+                  "ps": "10",
+              }
+              if event_name == "pull_request" and pr_number:
+                  params["pullRequest"] = pr_number
+              qs = urllib.parse.urlencode(params)
+              req = urllib.request.Request(
+                  f"https://sonarcloud.io/api/issues/search?{qs}",
+                  headers={"Authorization": f"Bearer {sonar_token}"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.load(resp)
+                  for issue in data.get("issues", []):
+                      path = issue.get("component", "").split(":")[-1]
+                      line = issue.get("line", "-")
+                      itype = issue.get("type", "?")
+                      msg = issue.get("message", "")[:120]
+                      issue_lines.append(f"- [{itype}] {path}:{line} — {msg}")
+              except Exception as exc:
+                  issue_lines.append(f"(Could not fetch Sonar issues: {exc})")
+
+          if event_name == "pull_request" and pr_number:
+              summary = f"Sonar Quality Gate failed on PR #{pr_number} ({repo})"
+              context = f"PR: {pr_url or f'#{pr_number}'}"
+          else:
+              summary = f"Sonar Quality Gate failed on {ref} ({repo})"
+              context = f"Branch: {ref} ({sha})"
+
+          sonar_url = (
+              f"https://sonarcloud.io/project/issues"
+              f"?id={urllib.parse.quote(sonar_key)}&resolved=false"
+          )
+          if event_name == "pull_request" and pr_number:
+              sonar_url = (
+                  f"https://sonarcloud.io/project/issues"
+                  f"?id={urllib.parse.quote(sonar_key)}"
+                  f"&pullRequest={pr_number}&resolved=false"
+              )
+
+          body_text = "\n".join(
+              [
+                  "Automated ticket from GitHub Actions.",
+                  "",
+                  f"Repo: {repo}",
+                  context,
+                  f"Actions run: {run_url}",
+                  f"SonarCloud: {sonar_url}",
+                  "",
+                  "Open Sonar issues (sample):",
+                  *(issue_lines or ["- (none returned)"]),
+              ]
+          )
+
+          def text_to_adf(text: str) -> dict:
+              paragraphs = []
+              for block in text.split("\n"):
+                  paragraphs.append(
+                      {
+                          "type": "paragraph",
+                          "content": [{"type": "text", "text": block or " "}],
+                      }
+                  )
+              return {"type": "doc", "version": 1, "content": paragraphs}
+
+          payload = {
+              "fields": {
+                  "project": {"key": project},
+                  "summary": summary[:255],
+                  "issuetype": {"name": "Bug"},
+                  "description": text_to_adf(body_text),
+              }
+          }
+
+          auth = base64.b64encode(
+              f'{os.environ["JIRA_EMAIL"]}:{os.environ["JIRA_API_TOKEN"]}'.encode()
+          ).decode()
+          req = urllib.request.Request(
+              f"{base}/rest/api/3/issue",
+              data=json.dumps(payload).encode(),
+              headers={
+                  "Authorization": f"Basic {auth}",
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+              },
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  created = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              err = exc.read().decode("utf-8", errors="replace")
+              print(f"Jira API error HTTP {exc.code}: {err}")
+              raise SystemExit(1)
+
+          key = created["key"]
+          ticket_url = f"{base}/browse/{key}"
+          print(f"Created Jira ticket {key}: {ticket_url}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"ticket_key={key}\n")
+              fh.write(f"ticket_url={ticket_url}\n")
+          PY
+
       - name: Notify Discord
         # Runs even when the scan or tests fail, so you still get an alert.
         # Uses the Discord bot REST API (no webhook).
@@ -61,6 +213,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_NAME: ${{ github.event_name }}
           SONAR_DASHBOARD: https://sonarcloud.io/project/overview?id=ayushgusain16_shoplite-sonar-demo
+          JIRA_TICKET_KEY: ${{ steps.jira.outputs.ticket_key }}
+          JIRA_TICKET_URL: ${{ steps.jira.outputs.ticket_url }}
         run: |
           if [ -z "$DISCORD_BOT_TOKEN" ] || [ -z "$DISCORD_CHANNEL_ID" ]; then
             echo "DISCORD_BOT_TOKEN or DISCORD_CHANNEL_ID is missing; skipping Discord notify."
@@ -81,18 +235,26 @@ jobs:
             CONTEXT="Branch \`${REF}\` (\`${SHA:0:7}\`)"
           fi
 
-          export EMOJI TITLE CONTEXT
+          if [ -n "$JIRA_TICKET_KEY" ]; then
+            JIRA_LINE="Jira: ${JIRA_TICKET_KEY} — ${JIRA_TICKET_URL}"
+          else
+            JIRA_LINE=""
+          fi
+
+          export EMOJI TITLE CONTEXT JIRA_LINE
           payload=$(python3 - <<'PY'
           import json, os
-          print(json.dumps({
-              "content": (
-                  f"{os.environ['EMOJI']} **{os.environ['TITLE']}**\n"
-                  f"Repo: `{os.environ['REPO']}`\n"
-                  f"{os.environ['CONTEXT']}\n"
-                  f"Run: {os.environ['RUN_URL']}\n"
-                  f"SonarCloud: {os.environ['SONAR_DASHBOARD']}"
-              )
-          }))
+          lines = [
+              f"{os.environ['EMOJI']} **{os.environ['TITLE']}**",
+              f"Repo: `{os.environ['REPO']}`",
+              os.environ['CONTEXT'],
+              f"Run: {os.environ['RUN_URL']}",
+              f"SonarCloud: {os.environ['SONAR_DASHBOARD']}",
+          ]
+          jira = os.environ.get("JIRA_LINE", "").strip()
+          if jira:
+              lines.append(jira)
+          print(json.dumps({"content": "\n".join(lines)}))
           PY
           )
 
