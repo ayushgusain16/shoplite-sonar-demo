@@ -37,9 +37,75 @@ jobs:
         run: pytest --cov=app --cov-report=xml --junitxml=test-results.xml
 
       - name: SonarCloud scan
+        id: sonar
         uses: SonarSource/sonarqube-scan-action@v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           # Make this job fail when the Quality Gate fails.
           args: -Dsonar.qualitygate.wait=true
+
+      - name: Notify Discord
+        # Runs even when the scan or tests fail, so you still get an alert.
+        # Uses the Discord bot REST API (no webhook).
+        if: always()
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          SONAR_DASHBOARD: https://sonarcloud.io/project/overview?id=ayushgusain16_shoplite-sonar-demo
+        run: |
+          if [ -z "$DISCORD_BOT_TOKEN" ] || [ -z "$DISCORD_CHANNEL_ID" ]; then
+            echo "DISCORD_BOT_TOKEN or DISCORD_CHANNEL_ID is missing; skipping Discord notify."
+            exit 0
+          fi
+
+          if [ "$JOB_STATUS" = "success" ]; then
+            EMOJI="✅"
+            TITLE="SonarCloud analysis passed"
+          else
+            EMOJI="❌"
+            TITLE="SonarCloud analysis failed"
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            CONTEXT="PR #${PR_NUMBER}: ${PR_URL}"
+          else
+            CONTEXT="Branch \`${REF}\` (\`${SHA:0:7}\`)"
+          fi
+
+          export EMOJI TITLE CONTEXT
+          payload=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "content": (
+                  f"{os.environ['EMOJI']} **{os.environ['TITLE']}**\n"
+                  f"Repo: `{os.environ['REPO']}`\n"
+                  f"{os.environ['CONTEXT']}\n"
+                  f"Run: {os.environ['RUN_URL']}\n"
+                  f"SonarCloud: {os.environ['SONAR_DASHBOARD']}"
+              )
+          }))
+          PY
+          )
+
+          http_code=$(curl -sS -o /tmp/discord-response.json -w "%{http_code}" \
+            -X POST "https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$payload")
+
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            echo "Discord API returned HTTP ${http_code}:"
+            cat /tmp/discord-response.json
+            exit 1
+          fi
+
+          echo "Discord notify succeeded (HTTP ${http_code})."
