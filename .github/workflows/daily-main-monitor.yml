@@ -139,12 +139,12 @@ jobs:
                   }
               )
 
-          parts = []
-          if tests_failed:
-              parts.append("tests failed")
-          if total:
-              parts.append(f"{total} Sonar issue(s)")
-          summary = f"[Daily main] {', '.join(parts)} ({repo})"
+          if tests_failed and total:
+              summary = "Test and scan issues on main"
+          elif tests_failed:
+              summary = "Test issue on main"
+          else:
+              summary = "Scan issue on main"
 
           sonar_url = (
               f"https://sonarcloud.io/project/issues"
@@ -230,6 +230,101 @@ jobs:
               "Content-Type": "application/json",
               "Accept": "application/json",
           }
+
+          # ---- Reuse an open ticket with the same title (avoid daily duplicates) ----
+          known_summaries = (
+              "Test issue on main",
+              "Scan issue on main",
+              "Test and scan issues on main",
+          )
+          # Match any open daily-monitor ticket for this project; prefer exact title match.
+          jql = (
+              f'project = "{project}" AND resolution = Unresolved AND ('
+              + " OR ".join(f'summary ~ "\\"{s}\\""' for s in known_summaries)
+              + ") ORDER BY updated DESC"
+          )
+          search_url = (
+              f"{base}/rest/api/3/search?"
+              + urllib.parse.urlencode({"jql": jql, "maxResults": "10", "fields": "summary,status"})
+          )
+          existing_key = None
+          existing_summary = None
+          try:
+              search_req = urllib.request.Request(search_url, headers=headers)
+              with urllib.request.urlopen(search_req, timeout=60) as resp:
+                  search_data = json.load(resp)
+              for issue in search_data.get("issues", []):
+                  found_summary = issue.get("fields", {}).get("summary", "")
+                  if found_summary == summary:
+                      existing_key = issue["key"]
+                      existing_summary = found_summary
+                      break
+              # If title changed (e.g. tests recovered but scan remains), reuse any open monitor ticket.
+              if existing_key is None and search_data.get("issues"):
+                  issue = search_data["issues"][0]
+                  existing_key = issue["key"]
+                  existing_summary = issue.get("fields", {}).get("summary", "")
+          except Exception as exc:
+              print(f"Jira search for existing ticket failed (will create new): {exc}")
+
+          if existing_key:
+              ticket_url = f"{base}/browse/{existing_key}"
+              print(
+                  f"Open ticket already exists ({existing_key}: {existing_summary}); "
+                  f"not creating a duplicate. Commenting with today's run."
+              )
+              comment_body = {
+                  "body": {
+                      "type": "doc",
+                      "version": 1,
+                      "content": [
+                          paragraph(
+                              f"Daily main monitor still seeing problems ({summary})."
+                          ),
+                          bullet_list(
+                              [
+                                  f"Tests: {tests_outcome}",
+                                  f"Sonar: {sonar_outcome}",
+                                  f"Open Sonar issues: {total}",
+                                  f"Actions run: {run_url}",
+                              ]
+                          ),
+                      ],
+                  }
+              }
+              # Prefer exact title: update summary if the failure type changed.
+              if existing_summary != summary:
+                  try:
+                      upd = urllib.request.Request(
+                          f"{base}/rest/api/3/issue/{existing_key}",
+                          data=json.dumps({"fields": {"summary": summary}}).encode(),
+                          headers=headers,
+                          method="PUT",
+                      )
+                      with urllib.request.urlopen(upd, timeout=60) as resp:
+                          resp.read()
+                      print(f"Updated ticket summary to: {summary}")
+                  except Exception as exc:
+                      print(f"Could not update ticket summary: {exc}")
+
+              try:
+                  cmt = urllib.request.Request(
+                      f"{base}/rest/api/3/issue/{existing_key}/comment",
+                      data=json.dumps(comment_body).encode(),
+                      headers=headers,
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(cmt, timeout=60) as resp:
+                      resp.read()
+                  print(f"Added comment on {existing_key}")
+              except Exception as exc:
+                  print(f"Could not comment on existing ticket: {exc}")
+
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"ticket_key={existing_key}\n")
+                  fh.write(f"ticket_url={ticket_url}\n")
+                  fh.write(f"issue_count={total}\n")
+              raise SystemExit(0)
 
           meta_req = urllib.request.Request(
               f"{base}/rest/api/3/issue/createmeta/{urllib.parse.quote(project)}/issuetypes",
