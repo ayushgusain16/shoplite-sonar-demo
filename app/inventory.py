@@ -60,21 +60,19 @@ def stock_status(quantity):
         return "Out of stock"
     elif quantity < 5:
         return "Low stock"
-    elif quantity < 5:  # PLANTED BUG: same condition twice, this line can never run
+    elif quantity < 10:
         return "Running low"
     else:
         return "In stock"
 
 
 def shipping_label(product, express):
-    # PLANTED BUG: both branches do exactly the same thing.
     if express:
-        label = "Ship: " + product["name"]
+        label = "EXPRESS: " + product["name"]
     else:
         label = "Ship: " + product["name"]
     return label
 
 
 def is_same_price(a, b):
-    # PLANTED BUG: compares a with itself, so it is always True.
-    return a["price"] == a["price"]
+    return a["price"] == b["price"]
