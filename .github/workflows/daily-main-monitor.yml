@@ -1,0 +1,368 @@
+name: Daily main monitor
+
+# Agent 1: check main every day ~6 PM IST, Discord + Jira if problems. No PR.
+on:
+  schedule:
+    - cron: "30 12 * * *"   # 18:00 IST (UTC+5:30)
+  workflow_dispatch:        # manual run from Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    name: Test, scan, notify
+    runs-on: ubuntu-latest
+    environment: SONARQUBE
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests with coverage
+        id: tests
+        continue-on-error: true
+        run: pytest --cov=app --cov-report=xml --junitxml=test-results.xml
+
+      - name: SonarCloud scan
+        id: sonar
+        if: always() && steps.tests.outcome != 'cancelled'
+        continue-on-error: true
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.branch.name=main
+
+      - name: Create Jira ticket if issues found
+        id: jira
+        if: always() && (steps.sonar.outcome == 'success' || steps.sonar.outcome == 'failure' || steps.tests.outcome == 'failure')
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ayushgusain16_shoplite-sonar-demo
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REF: main
+          SHA: ${{ github.sha }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          SONAR_OUTCOME: ${{ steps.sonar.outcome }}
+        run: |
+          python3 <<'PY'
+          import json, os, urllib.error, urllib.parse, urllib.request, base64
+
+          required = [
+              "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_PROJECT_KEY", "SONAR_TOKEN",
+          ]
+          missing = [k for k in required if not os.environ.get(k)]
+          if missing:
+              print(f"Missing secrets: {', '.join(missing)}; skipping Jira ticket.")
+              raise SystemExit(0)
+
+          base = os.environ["JIRA_BASE_URL"].rstrip("/")
+          project = os.environ["JIRA_PROJECT_KEY"]
+          sonar_key = os.environ["SONAR_PROJECT_KEY"]
+          sonar_token = os.environ["SONAR_TOKEN"]
+          run_url = os.environ["RUN_URL"]
+          repo = os.environ["REPO"]
+          ref = os.environ.get("REF", "main")
+          sha = os.environ.get("SHA", "")[:7]
+          tests_outcome = os.environ.get("TESTS_OUTCOME", "")
+          sonar_outcome = os.environ.get("SONAR_OUTCOME", "")
+
+          def sonar_get(path_qs: str):
+              req = urllib.request.Request(
+                  f"https://sonarcloud.io/api/{path_qs}",
+                  headers={"Authorization": f"Bearer {sonar_token}"},
+              )
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return json.load(resp)
+
+          params = {
+              "componentKeys": sonar_key,
+              "resolved": "false",
+              "ps": "50",
+              "facets": "types,severities",
+              "branch": "main",
+          }
+
+          issues = []
+          total = 0
+          type_counts = {}
+          sev_counts = {}
+          try:
+              data = sonar_get("issues/search?" + urllib.parse.urlencode(params))
+              issues = data.get("issues", [])
+              total = data.get("total", len(issues))
+              for facet in data.get("facets", []):
+                  if facet.get("property") == "types":
+                      type_counts = {v["val"]: v["count"] for v in facet.get("values", [])}
+                  if facet.get("property") == "severities":
+                      sev_counts = {v["val"]: v["count"] for v in facet.get("values", [])}
+          except Exception as exc:
+              print(f"Could not fetch Sonar issues: {exc}")
+
+          tests_failed = tests_outcome == "failure"
+          if total == 0 and not tests_failed:
+              print("No open Sonar issues and tests passed; skipping Jira ticket.")
+              raise SystemExit(0)
+
+          detailed = []
+          for i, issue in enumerate(issues, start=1):
+              path = issue.get("component", "").split(":")[-1]
+              detailed.append(
+                  {
+                      "index": i,
+                      "type": issue.get("type", "UNKNOWN"),
+                      "severity": issue.get("severity", "UNKNOWN"),
+                      "path": path,
+                      "line": issue.get("line", "n/a"),
+                      "rule": issue.get("rule", ""),
+                      "message": issue.get("message", "").strip(),
+                  }
+              )
+
+          parts = []
+          if tests_failed:
+              parts.append("tests failed")
+          if total:
+              parts.append(f"{total} Sonar issue(s)")
+          summary = f"[Daily main] {', '.join(parts)} ({repo})"
+
+          sonar_url = (
+              f"https://sonarcloud.io/project/issues"
+              f"?id={urllib.parse.quote(sonar_key)}&branch=main&resolved=false"
+          )
+
+          def paragraph(text: str) -> dict:
+              return {"type": "paragraph", "content": [{"type": "text", "text": text or " "}]}
+
+          def heading(text: str, level: int = 2) -> dict:
+              return {
+                  "type": "heading",
+                  "attrs": {"level": level},
+                  "content": [{"type": "text", "text": text}],
+              }
+
+          def bullet_list(items: list[str]) -> dict:
+              return {
+                  "type": "bulletList",
+                  "content": [
+                      {"type": "listItem", "content": [paragraph(item)]} for item in items
+                  ],
+              }
+
+          type_summary = ", ".join(f"{k}: {v}" for k, v in sorted(type_counts.items())) or "n/a"
+          sev_summary = ", ".join(f"{k}: {v}" for k, v in sorted(sev_counts.items())) or "n/a"
+
+          content = [
+              heading("Daily main monitor", 2),
+              paragraph("Automated ticket from GitHub Actions (Agent 1). No PR opened."),
+              heading("Context", 3),
+              bullet_list(
+                  [
+                      f"Repo: {repo}",
+                      f"Branch: {ref} ({sha})",
+                      f"Tests step: {tests_outcome}",
+                      f"Sonar step: {sonar_outcome}",
+                      f"Actions run: {run_url}",
+                      f"Sonar issues page: {sonar_url}",
+                  ]
+              ),
+              heading("Summary", 3),
+              bullet_list(
+                  [
+                      f"Total open Sonar issues: {total}",
+                      f"By type: {type_summary}",
+                      f"By severity: {sev_summary}",
+                  ]
+              ),
+          ]
+
+          if detailed:
+              content.append(heading("Issues (details)", 3))
+              for item in detailed:
+                  content.append(
+                      heading(
+                          f"{item['index']}. [{item['type']}] {item['severity']} — {item['path']}:{item['line']}",
+                          4,
+                      )
+                  )
+                  content.append(
+                      bullet_list(
+                          [
+                              f"Message: {item['message']}",
+                              f"Rule: {item['rule']}",
+                              f"File: {item['path']}",
+                              f"Line: {item['line']}",
+                          ]
+                      )
+                  )
+              if total > len(detailed):
+                  content.append(
+                      paragraph(f"Showing {len(detailed)} of {total} issues. See SonarCloud for the full list.")
+                  )
+
+          description = {"type": "doc", "version": 1, "content": content}
+
+          auth = base64.b64encode(
+              f'{os.environ["JIRA_EMAIL"]}:{os.environ["JIRA_API_TOKEN"]}'.encode()
+          ).decode()
+          headers = {
+              "Authorization": f"Basic {auth}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+          }
+
+          meta_req = urllib.request.Request(
+              f"{base}/rest/api/3/issue/createmeta/{urllib.parse.quote(project)}/issuetypes",
+              headers=headers,
+          )
+          with urllib.request.urlopen(meta_req, timeout=60) as resp:
+              meta = json.load(resp)
+
+          issue_types = meta.get("issueTypes") or meta.get("values") or []
+          if not issue_types:
+              print(f"No creatable issue types found for project {project}: {meta}")
+              raise SystemExit(1)
+
+          preferred = ("Bug", "Task", "Story", "Incident")
+          by_name = {t.get("name", ""): t for t in issue_types if not t.get("subtask")}
+          chosen = None
+          for name in preferred:
+              if name in by_name:
+                  chosen = by_name[name]
+                  break
+          if chosen is None:
+              chosen = next((t for t in issue_types if not t.get("subtask")), issue_types[0])
+
+          print(f"Using Jira issue type {chosen.get('name')} (id={chosen.get('id')})")
+
+          payload = {
+              "fields": {
+                  "project": {"key": project},
+                  "summary": summary[:255],
+                  "issuetype": {"id": chosen["id"]},
+                  "description": description,
+              }
+          }
+
+          req = urllib.request.Request(
+              f"{base}/rest/api/3/issue",
+              data=json.dumps(payload).encode(),
+              headers=headers,
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  created = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              err = exc.read().decode("utf-8", errors="replace")
+              print(f"Jira API error HTTP {exc.code}: {err}")
+              raise SystemExit(1)
+
+          key = created["key"]
+          ticket_url = f"{base}/browse/{key}"
+          print(f"Created Jira ticket {key}: {ticket_url}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"ticket_key={key}\n")
+              fh.write(f"ticket_url={ticket_url}\n")
+              fh.write(f"issue_count={total}\n")
+          PY
+
+      - name: Notify Discord
+        if: always()
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          SONAR_OUTCOME: ${{ steps.sonar.outcome }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SONAR_DASHBOARD: https://sonarcloud.io/project/overview?id=ayushgusain16_shoplite-sonar-demo
+          JIRA_TICKET_KEY: ${{ steps.jira.outputs.ticket_key }}
+          JIRA_TICKET_URL: ${{ steps.jira.outputs.ticket_url }}
+          JIRA_ISSUE_COUNT: ${{ steps.jira.outputs.issue_count }}
+        run: |
+          if [ -z "$DISCORD_BOT_TOKEN" ] || [ -z "$DISCORD_CHANNEL_ID" ]; then
+            echo "DISCORD_BOT_TOKEN or DISCORD_CHANNEL_ID is missing; skipping Discord notify."
+            exit 0
+          fi
+
+          if [ "$TESTS_OUTCOME" = "success" ] && [ "$SONAR_OUTCOME" = "success" ]; then
+            EMOJI="✅"
+            TITLE="Daily main monitor — clean"
+          else
+            EMOJI="❌"
+            TITLE="Daily main monitor — problems found"
+          fi
+
+          if [ -n "$JIRA_TICKET_KEY" ]; then
+            JIRA_LINE="Jira: ${JIRA_TICKET_KEY} (${JIRA_ISSUE_COUNT:-?} Sonar issues) — ${JIRA_TICKET_URL}"
+          else
+            JIRA_LINE="Jira: none"
+          fi
+
+          export EMOJI TITLE JIRA_LINE
+          payload=$(python3 - <<'PY'
+          import json, os
+          lines = [
+              f"{os.environ['EMOJI']} **{os.environ['TITLE']}**",
+              f"Repo: `{os.environ['REPO']}`",
+              f"Branch: `main` (`{os.environ['SHA'][:7]}`)",
+              f"Tests: {os.environ['TESTS_OUTCOME']} | Sonar: {os.environ['SONAR_OUTCOME']}",
+              f"Run: {os.environ['RUN_URL']}",
+              f"SonarCloud: {os.environ['SONAR_DASHBOARD']}",
+              os.environ['JIRA_LINE'],
+          ]
+          print(json.dumps({"content": "\n".join(lines)}))
+          PY
+          )
+
+          http_code=$(curl -sS -o /tmp/discord-response.json -w "%{http_code}" \
+            -X POST "https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$payload")
+
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            echo "Discord API returned HTTP ${http_code}:"
+            cat /tmp/discord-response.json
+            exit 1
+          fi
+
+          echo "Discord notify succeeded (HTTP ${http_code})."
+
+      - name: Fail job if tests or Sonar Quality Gate failed
+        if: always()
+        run: |
+          failed=0
+          if [ "${{ steps.tests.outcome }}" = "failure" ]; then
+            echo "Tests failed."
+            failed=1
+          fi
+          if [ "${{ steps.sonar.outcome }}" = "failure" ] || [ "${{ steps.sonar.outcome }}" = "skipped" ]; then
+            echo "SonarCloud failed or was skipped."
+            failed=1
+          fi
+          exit "$failed"
