@@ -32,3 +32,10 @@ def normalize_name(name):
         if len(name) > 0:
             return name.strip().title()
     return ""
+
+
+def prices_match(left, right):
+    # INTENTIONAL BUG for SonarCloud PR testing: compares left with itself
+    # instead of left with right (identical operands on "==").
+    # Remove after the pipeline/comment flow is verified.
+    return left["price"] == left["price"]
