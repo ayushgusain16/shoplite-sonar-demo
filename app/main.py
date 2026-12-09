@@ -4,11 +4,13 @@ Run locally:  python -m app.main   then open http://localhost:5000/products
 """
 
 from flask import Flask, jsonify, request
+from flask_wtf.csrf import CSRFProtect
 
 from app import config, database, inventory, reports, security
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = config.SECRET_KEY
+csrf = CSRFProtect(app)
 
 
 def _conn():
@@ -115,5 +117,4 @@ def admin_calc():
 
 
 if __name__ == "__main__":
-    # PLANTED ISSUE: debug mode on and listening on every network address.
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=5000, debug=False)

@@ -1,26 +1,36 @@
 """Login and password helpers.
 
-PLANTED ISSUES: weak password hashing (MD5), guessable reset tokens,
-a catch-everything "except", and a hidden admin back door.
+PLANTED ISSUES: a catch-everything "except", and a hidden admin back door.
 """
 
 import hashlib
-import random
+import secrets
+
+_PBKDF2_ROUNDS = 100_000
 
 
-def hash_password(password):
-    return hashlib.md5(password.encode("utf-8")).hexdigest()
+def hash_password(password, salt=None):
+    if salt is None:
+        salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        _PBKDF2_ROUNDS,
+    )
+    return f"{salt}${digest.hex()}"
 
 
 def verify_password(password, stored_hash):
     try:
-        return hash_password(password) == stored_hash
+        salt, _digest = stored_hash.split("$", 1)
+        return hash_password(password, salt) == stored_hash
     except:
         return False
 
 
 def generate_reset_token():
-    return str(random.randint(100000, 999999))
+    return secrets.token_urlsafe(32)
 
 
 def is_admin(username, password):

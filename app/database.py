@@ -50,10 +50,10 @@ def get_product(conn, product_id):
 
 
 def find_products_by_name(conn, name):
-    # PLANTED ISSUE: the search text is glued straight into the SQL.
-    # Typing  ' OR '1'='1  as the name returns every product (SQL injection).
-    query = "SELECT * FROM products WHERE name LIKE '%" + name + "%'"
-    rows = conn.execute(query).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM products WHERE name LIKE ?",
+        (f"%{name}%",),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -65,10 +65,8 @@ def delete_product(conn, product_id):
 
 
 def safe_close(conn):
-    # PLANTED BUG: "return" inside "finally" always wins,
-    # so this function always returns False and hides any error.
     try:
         conn.close()
         return True
-    finally:
+    except Exception:
         return False
